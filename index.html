@@ -956,6 +956,34 @@
 
   const HOME = { center: [37.715, 55.614], zoom: 14.05, pitch: 57, bearing: -20 };
 
+  // Основной стиль — Liberty с OpenFreeMap. Если его хост недоступен (бывает,
+  // когда провайдер или антивирус блокирует CDN), карта сама переключается
+  // на резервный стиль CARTO: там тоже есть реальные высоты зданий.
+  const STYLE_PROFILES = {
+    liberty: {
+      dark: "https://tiles.openfreemap.org/styles/liberty",
+      light: "https://tiles.openfreemap.org/styles/liberty",
+      font: ["Noto Sans Bold"],
+      buildingSource: "openmaptiles",
+      buildingLayer: "building",
+      heightProp: "render_height",
+      attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> · <a href="https://maplibre.org" target="_blank" rel="noopener">MapLibre</a>'
+    },
+    carto: {
+      dark: "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+      light: "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json",
+      font: ["Noto Sans Regular"],
+      buildingSource: "protomaps",
+      buildingLayer: "buildings",
+      heightProp: "height",
+      attribution: '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a> · <a href="https://maplibre.org" target="_blank" rel="noopener">MapLibre</a>'
+    }
+  };
+
+  let styleProfile = "liberty";
+  let activeStyleUrl = "";
+  const profile = () => STYLE_PROFILES[styleProfile];
+
   // ============ 2. Утилиты и иконки ============
   const $ = (sel, root = document) => root.querySelector(sel);
   const $$ = (sel, root = document) => Array.from(root.querySelectorAll(sel));
@@ -1027,11 +1055,17 @@
   // ============ 3. Инициализация карты ============
   let map = null;
 
+  function updateAttribution() {
+    const el = $(".attribution");
+    if (el) el.innerHTML = profile().attribution;
+  }
+
   function createMap() {
+    activeStyleUrl = profile()[currentTheme];
     try {
       map = new maplibregl.Map({
         container: "map",
-        style: "https://tiles.openfreemap.org/styles/liberty",
+        style: activeStyleUrl,
         center: HOME.center,
         zoom: HOME.zoom,
         pitch: HOME.pitch,
@@ -1049,6 +1083,33 @@
       return false;
     }
     return true;
+  }
+
+  // Быстрая проверка доступности стиля до создания карты: если хост
+  // блокируется (провайдер, антивирус), запрос может висеть бесконечно,
+  // поэтому ждём не больше нескольких секунд и сразу берём резервный стиль.
+  function probeStyle(url, timeout) {
+    return new Promise((resolve) => {
+      if (typeof fetch !== "function" || typeof AbortController !== "function") {
+        resolve(true);
+        return;
+      }
+      let settled = false;
+      const ctrl = new AbortController();
+      const timer = setTimeout(() => {
+        try { ctrl.abort(); } catch (err) {}
+        finish(false);
+      }, timeout);
+      function finish(ok) {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(ok);
+      }
+      fetch(url, { signal: ctrl.signal, mode: "cors" })
+        .then((res) => finish(res.ok))
+        .catch(() => finish(false));
+    });
   }
 
   // Отступ слева, чтобы центр карты не прятался за панелью на ноутбуке
@@ -1184,21 +1245,31 @@
       const c2 = dark ? "#35434f" : "#c9cfd4";
       const c3 = dark ? "#455767" : "#bac1c8";
       const hover = dark ? "#67e8c9" : "#0c8f7c";
+      // У Liberty высота здания лежит в render_height, у CARTO — в height.
+      const height = ["coalesce", ["get", profile().heightProp], 10];
+      map.setPaintProperty("building-3d", "fill-extrusion-height", height);
       map.setPaintProperty("building-3d", "fill-extrusion-color", [
         "case",
         ["boolean", ["feature-state", "hover"], false],
         hover,
-        ["interpolate", ["linear"], ["coalesce", ["get", "render_height"], 10],
-          0, c0, 25, c1, 80, c2, 160, c3]
+        ["interpolate", ["linear"], height, 0, c0, 25, c1, 80, c2, 160, c3]
       ]);
       map.setPaintProperty("building-3d", "fill-extrusion-opacity", dark ? 0.95 : 0.85);
+    }
+
+    // Резервный стиль тёмный сам по себе, но фон подгоняем под панели интерфейса.
+    if (styleProfile === "carto" && map.getLayer("background")) {
+      map.setPaintProperty("background", "background-color", dark ? "#0a0e13" : "#f7f5f2");
     }
   }
 
   function applyMapTheme(theme) {
     try {
-      if (theme === "dark") applyDarkPaint();
-      else restoreOriginals();
+      // Резервный стиль уже содержит готовые цвета, перекрашивать его не нужно.
+      if (styleProfile === "liberty") {
+        if (theme === "dark") applyDarkPaint();
+        else restoreOriginals();
+      }
       applyCustomLayerTheme(theme);
     } catch (err) {
       console.warn("Не удалось применить тему карты:", err);
@@ -1206,52 +1277,95 @@
   }
   // ============ 5. Слои районов ============
   function addDistrictLayers() {
-    map.addSource("districts", { type: "geojson", data: DISTRICT_GEOJSON });
-    map.addLayer({
-      id: "district-fill",
-      type: "fill",
-      source: "districts",
-      paint: { "fill-color": "#5fd0c0", "fill-opacity": 0.07 }
-    });
-    map.addLayer({
-      id: "district-line",
-      type: "line",
-      source: "districts",
-      layout: { "line-join": "round", "line-cap": "round" },
-      paint: {
-        "line-color": "#5fd0c0",
-        "line-width": 2,
-        "line-opacity": 0.6,
-        "line-dasharray": [3, 1.6]
-      }
-    });
+    if (!map.getSource("districts")) {
+      map.addSource("districts", { type: "geojson", data: DISTRICT_GEOJSON });
+    }
+    if (!map.getLayer("district-fill")) {
+      map.addLayer({
+        id: "district-fill",
+        type: "fill",
+        source: "districts",
+        paint: { "fill-color": "#5fd0c0", "fill-opacity": 0.07 }
+      });
+    }
+    if (!map.getLayer("district-line")) {
+      map.addLayer({
+        id: "district-line",
+        type: "line",
+        source: "districts",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": "#5fd0c0",
+          "line-width": 2,
+          "line-opacity": 0.6,
+          "line-dasharray": [3, 1.6]
+        }
+      });
+    }
 
     // Отдельные подписи районов, чтобы они читались поверх 3D-зданий
-    map.addSource("district-labels", { type: "geojson", data: DISTRICT_LABELS });
-    map.addLayer({
-      id: "district-label",
-      type: "symbol",
-      source: "district-labels",
-      minzoom: 12,
-      layout: {
-        "text-field": ["get", "name"],
-        "text-font": ["Noto Sans Bold"],
-        "text-size": ["interpolate", ["linear"], ["zoom"], 12, 10, 15, 13, 18, 15],
-        "text-letter-spacing": 0.1,
-        "text-transform": "uppercase",
-        "text-allow-overlap": false
-      },
-      paint: {
-        "text-color": "#5fd0c0",
-        "text-halo-color": "#070b0f",
-        "text-halo-width": 1.4,
-        "text-opacity": 0.85
-      }
+    if (!map.getSource("district-labels")) {
+      map.addSource("district-labels", { type: "geojson", data: DISTRICT_LABELS });
+    }
+    if (!map.getLayer("district-label")) {
+      map.addLayer({
+        id: "district-label",
+        type: "symbol",
+        source: "district-labels",
+        minzoom: 12,
+        layout: {
+          "text-field": ["get", "name"],
+          "text-font": profile().font,
+          "text-size": ["interpolate", ["linear"], ["zoom"], 12, 10, 15, 13, 18, 15],
+          "text-letter-spacing": 0.1,
+          "text-transform": "uppercase",
+          "text-allow-overlap": false
+        },
+        paint: {
+          "text-color": "#5fd0c0",
+          "text-halo-color": "#070b0f",
+          "text-halo-width": 1.4,
+          "text-opacity": 0.85
+        }
+      });
+    }
+  }
+
+  // У Liberty 3D-здания уже есть в стиле, у резервного стиля их нужно создать самим.
+  function ensureBuildingLayer() {
+    if (map.getLayer("building-3d")) return;
+    if (!map.getSource(profile().buildingSource)) return;
+
+    // Вставляем под первый символьный слой, чтобы подписи остались сверху.
+    let beforeId;
+    map.getStyle().layers.forEach((layer) => {
+      if (!beforeId && layer.type === "symbol") beforeId = layer.id;
     });
+
+    map.addLayer(
+      {
+        id: "building-3d",
+        type: "fill-extrusion",
+        source: profile().buildingSource,
+        "source-layer": profile().buildingLayer,
+        minzoom: 14,
+        paint: {
+          "fill-extrusion-color": "#28343f",
+          "fill-extrusion-height": ["coalesce", ["get", profile().heightProp], 10],
+          "fill-extrusion-base": ["coalesce", ["get", "min_height"], 0],
+          "fill-extrusion-opacity": 0.95,
+          "fill-extrusion-vertical-gradient": true
+        }
+      },
+      beforeId
+    );
   }
 
   // Подсветка здания под курсором через feature-state
+  let hoverBound = false;
   function enableBuildingHover() {
+    if (hoverBound) return;
+    hoverBound = true;
     const layerId = "building-3d";
     let hovered = null;
 
@@ -1469,6 +1583,16 @@
     const meta = document.querySelector('meta[name="theme-color"]');
     if (meta) meta.setAttribute("content", currentTheme === "dark" ? "#0a0e13" : "#e9eef4");
     if (mapReady) applyMapTheme(currentTheme);
+    // В резервном режиме тёмная и светлая темы — это два разных стиля CARTO,
+    // поэтому переключаем стиль целиком, а слои пересоздаются в style.load.
+    if (mapReady && styleProfile === "carto" && activeStyleUrl !== profile()[currentTheme]) {
+      activeStyleUrl = profile()[currentTheme];
+      try {
+        map.setStyle(activeStyleUrl, { diff: false });
+      } catch (err) {
+        console.warn("Не удалось переключить стиль карты:", err);
+      }
+    }
     if (persist) {
       try { localStorage.setItem("ob-theme", currentTheme); } catch (e) {}
     }
@@ -1796,32 +1920,27 @@
   }
 
   function initMapEvents() {
-    let loadTimeout = setTimeout(() => {
-      if (!mapReady) {
-        showLoaderError("Карта загружается слишком долго. Проверьте подключение к интернету и обновите страницу.");
-      }
-    }, 20000);
+    let loadTimeout = null;
+    let switchedAtRuntime = false;
 
-    // Слой природного рельефа из Liberty виден только до zoom 7, а карта начинается с 11.
-    // Заодно убираем его растровый источник: если он не отвечает, событие load не наступает.
-    map.on("style.load", () => {
-      try {
-        if (map.getLayer("natural_earth")) map.removeLayer("natural_earth");
-        if (map.getSource("ne2_shaded")) map.removeSource("ne2_shaded");
-      } catch (err) {
-        console.warn("Не удалось убрать слой рельефа:", err);
+    // Всё, что нужно после загрузки любого стиля: свои слои, тема, маркеры.
+    function onStyleReady() {
+      if (styleProfile === "liberty") {
+        // Слой природного рельефа из Liberty виден только до zoom 7, а карта начинается с 11.
+        // Заодно убираем его растровый источник: если он не отвечает, событие load не наступает.
+        try {
+          if (map.getLayer("natural_earth")) map.removeLayer("natural_earth");
+          if (map.getSource("ne2_shaded")) map.removeSource("ne2_shaded");
+        } catch (err) {
+          console.warn("Не удалось убрать слой рельефа:", err);
+        }
       }
-    });
-
-    map.on("load", () => {
-      mapReady = true;
-      styleReady = true;
-      clearTimeout(loadTimeout);
       try {
+        ensureBuildingLayer();
         addDistrictLayers();
         applyMapTheme(currentTheme);
         enableBuildingHover();
-        addMarkers();
+        if (markers.size === 0) addMarkers();
       } catch (err) {
         console.error("Не удалось добавить слои карты:", err);
       }
@@ -1829,16 +1948,57 @@
       renderList();
       updateCompass();
       updatePitchBtn();
-      hideLoader();
-    });
+    }
 
-    map.on("error", (e) => {
-      const message = e && e.error && e.error.message ? e.error.message : "";
-      if (!mapReady && /style|sprite|glyph|fetch/i.test(message)) {
+    // Переключение на резервный стиль CARTO: он открывается там, где
+    // основной хост блокируется провайдером или антивирусом.
+    function useFallback() {
+      if (styleProfile !== "liberty") {
         clearTimeout(loadTimeout);
-        showLoaderError("Не удалось загрузить стиль карты. Проверьте интернет и обновите страницу.");
+        showLoaderError("Не удалось загрузить карту. Проверьте подключение к интернету и обновите страницу.");
+        return;
+      }
+      clearTimeout(loadTimeout);
+      styleProfile = "carto";
+      activeStyleUrl = profile()[currentTheme];
+      switchedAtRuntime = true;
+      loaderText.textContent = "Загружаем резервную карту…";
+      updateAttribution();
+      loadTimeout = setTimeout(() => {
+        if (!mapReady) showLoaderError("Не удалось загрузить карту. Проверьте подключение к интернету и обновите страницу.");
+      }, 12000);
+      try {
+        map.setStyle(activeStyleUrl, { diff: false });
+      } catch (err) {
+        showLoaderError("Не удалось загрузить карту. Проверьте подключение к интернету и обновите страницу.");
+      }
+    }
+
+    map.on("style.load", () => {
+      mapReady = true;
+      styleReady = true;
+      clearTimeout(loadTimeout);
+      onStyleReady();
+      hideLoader();
+      if (switchedAtRuntime) {
+        switchedAtRuntime = false;
+        toast("Основной стиль недоступен — включена резервная карта.", 6000);
       }
     });
+
+    // Ошибки до первой успешной загрузки стиля — повод сразу взять резервный.
+    map.on("error", (e) => {
+      if (mapReady || styleProfile !== "liberty") return;
+      const err = e && e.error;
+      const url = (err && err.url) || "";
+      const message = (err && err.message) || "";
+      if (/openfreemap|style|sprite|glyph/i.test(url + " " + message)) useFallback();
+    });
+
+    // Страховка на случай, если запрос висит молча: 9 секунд — и резервный стиль.
+    loadTimeout = setTimeout(() => {
+      if (!mapReady) useFallback();
+    }, 9000);
   }
 
   // ============ 14. Старт ============
@@ -1847,11 +2007,21 @@
   wireUi();
   renderList();
 
-  if (createMap()) {
-    syncPadding();
-    wireMapControls();
-    initMapEvents();
-  }
+  // Сначала быстро проверяем, отвечает ли основной хост стиля. Если нет —
+  // карта сразу создаётся на резервном стиле, без долгого ожидания.
+  (async function start() {
+    const reachable = await probeStyle(STYLE_PROFILES.liberty[currentTheme], 6000);
+    if (!reachable) {
+      styleProfile = "carto";
+      loaderText.textContent = "Загружаем резервную карту…";
+    }
+    if (createMap()) {
+      updateAttribution();
+      syncPadding();
+      wireMapControls();
+      initMapEvents();
+    }
+  })();
 })();
 </script>
 </body>
