@@ -798,6 +798,7 @@
     <ul>
       <li><a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> — здания, улицы, границы и объекты (лицензия ODbL).</li>
       <li><a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> — бесплатные векторные тайлы и стиль Liberty.</li>
+      <li><a href="https://carto.com/attributions" target="_blank" rel="noopener">CARTO</a> — резервные тайлы и стиль, если основной сервер недоступен.</li>
       <li><a href="https://maplibre.org" target="_blank" rel="noopener">MapLibre GL JS</a> — открытый движок интерактивных 3D-карт.</li>
       <li>Координаты объектов сверены с OpenStreetMap и Википедией.</li>
     </ul>
@@ -1048,6 +1049,7 @@
   let currentTheme = document.documentElement.dataset.theme === "light" ? "light" : "dark";
   let styleReady = false;
   let mapReady = false;
+  let switchToFallback = null;
   let activeId = null;
   let popup = null;
   let youMarker = null;
@@ -1999,6 +2001,8 @@
     loadTimeout = setTimeout(() => {
       if (!mapReady) useFallback();
     }, 9000);
+
+    switchToFallback = useFallback;
   }
 
   // ============ 14. Старт ============
@@ -2010,16 +2014,20 @@
   // Сначала быстро проверяем, отвечает ли основной хост стиля. Если нет —
   // карта сразу создаётся на резервном стиле, без долгого ожидания.
   (async function start() {
-    const reachable = await probeStyle(STYLE_PROFILES.liberty[currentTheme], 6000);
-    if (!reachable) {
-      styleProfile = "carto";
-      loaderText.textContent = "Загружаем резервную карту…";
-    }
+    // Проверку и создание карты запускаем одновременно: пока идёт проверка,
+    // основной стиль успевает загрузиться, если хост доступен.
+    const probe = probeStyle(STYLE_PROFILES.liberty[currentTheme], 3000);
     if (createMap()) {
       updateAttribution();
       syncPadding();
       wireMapControls();
       initMapEvents();
+    }
+    const reachable = await probe;
+    if (!reachable && styleProfile === "liberty" && !mapReady) {
+      // Проверка не прошла, а стиль ещё не загрузился — переключаемся сразу,
+      // не дожидаясь девятисекундного таймаута.
+      if (typeof switchToFallback === "function") switchToFallback();
     }
   })();
 })();
